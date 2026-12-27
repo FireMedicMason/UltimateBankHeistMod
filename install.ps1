@@ -2,7 +2,7 @@
 param([switch]$NoGui)
 
 $ErrorActionPreference = 'Stop'
-$Version = '0.2.3-ALPHA' # keep in step with Config.VERSION
+$Version = '0.2.4-ALPHA' # keep in step with Config.VERSION
 $Payload = Join-Path $PSScriptRoot 'scripts'
 $ViseDir = Join-Path $PSScriptRoot 'vise' # the official VISE runner bundle, added by build-package.ps1
 $SkipFolders = 'Windows', '$Recycle.Bin', 'System Volume Information', 'ProgramData', 'AppData', 'node_modules', 'WinSxS'

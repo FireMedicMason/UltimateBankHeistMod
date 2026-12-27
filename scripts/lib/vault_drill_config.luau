@@ -26,7 +26,7 @@ Config.SETTINGS = {
 	{ "hack_levels", 3, 1, 9, true },
 }
 
-Config.VERSION = "0.2.3-ALPHA"
+Config.VERSION = "0.2.4-ALPHA"
 
 -- Pages in the VISE menu: name, then { setting, amount one press changes it } pairs.
 Config.PAGES = {
