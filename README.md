@@ -6,8 +6,8 @@ Drill open bank vault doors. Single player only as of now. Written for VISE and 
 ## Install
 
 Unzip everything, then double-click `install.cmd`. It searches your drives for runner folders, you pick one, and it
-installs the mod there, with VISE 1.0.1 first if that folder does not have it (close the game before installing). A folder with an older VISE can be
-updated to 1.0.1 the same way (the installer asks when you pick such a folder), or download the mod only.
+installs the mod there, with VISE 1.1.0 first if that folder does not have it (close the game before installing). A folder with an older VISE can be
+updated to 1.1.0 the same way (the installer asks when you pick such a folder), or download the mod only.
 "Remove mod" takes out only Vault Drill. "Remove mod + VISE" also runs VISE's own uninstaller, after which VISE mods stop working, and asks whether to delete your plugins and scripts folders too (they go to the Recycle Bin, with every other mod and saved setting in them). Otherwise your own files and saved settings stay. Updating VISE keeps your mods, plugins and scripts. The window opens in dark mode; untick "Dark mode" for light. If the mod is already in that folder the button says Update: your settings are
 kept, and any file it replaces is copied to `vault_drill_backup\` in the runner folder first.
 
