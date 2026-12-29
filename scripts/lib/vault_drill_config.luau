@@ -23,10 +23,10 @@ Config.SETTINGS = {
 	{ "cart_stacks", 8, 0, 16, true },
 	{ "hack_speed", 8, 3, 20, false },
 	{ "hack_lives", 3, 1, 9, true },
-	{ "hack_levels", 3, 1, 9, true },
+	{ "hack_levels", 3, 1, 18, true },
 }
 
-Config.VERSION = "0.2.4-ALPHA"
+Config.VERSION = "0.2.5-ALPHA"
 
 -- Pages in the VISE menu: name, then { setting, amount one press changes it } pairs.
 Config.PAGES = {
@@ -53,6 +53,7 @@ Config.TOGGLES = {
 	{ "hack_alarm", true },
 	{ "hack_room", true },
 	{ "hack_reset", true },
+	{ "return_stars", true }, -- going back into the bank after the robbery gets 2 stars
 }
 
 -- Default bindings; change them in the menu. The keys and buttons below are what the menu cycles through.

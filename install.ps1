@@ -2,9 +2,13 @@
 param([switch]$NoGui)
 
 $ErrorActionPreference = 'Stop'
-$Version = '0.2.4-ALPHA' # keep in step with Config.VERSION
+$Version = '0.2.5-ALPHA' # keep in step with Config.VERSION
 $Payload = Join-Path $PSScriptRoot 'scripts'
-$ViseDir = Join-Path $PSScriptRoot 'vise' # the official VISE runner bundle, added by build-package.ps1
+# VISE is not in this package: the newest release is looked up on GitHub, and downloaded only if the player picks it.
+$ViseRepo = 'letilav0/VISE'
+$script:Latest = $null # the newest release, once GitHub has answered
+$ViseDir = $null # the downloaded runner bundle
+$script:Download = $null
 $SkipFolders = 'Windows', '$Recycle.Bin', 'System Volume Information', 'ProgramData', 'AppData', 'node_modules', 'WinSxS'
 # The window's text, in its own UTF-8 file: Windows PowerShell misreads accents typed into a script.
 $Strings = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'installer-lang.json')) | ConvertFrom-Json
@@ -21,18 +25,58 @@ function Test-Vise([string]$Dir) {
     [IO.File]::Exists([IO.Path]::Combine($Dir, 'plugins', 'vise-luau.asi'))
 }
 
-function Test-ViseBundle { Test-Path -LiteralPath (Join-Path $ViseDir 'Install-VISE.cmd') }
+function Test-ViseBundle { $ViseDir -and (Test-Path -LiteralPath (Join-Path $ViseDir 'Install-VISE.cmd')) }
 
-# The runner program names VISE's own installer looks for, read from it so the list is not copied here.
+# Windows PowerShell does not always offer the TLS version GitHub needs, and its progress bar slows downloads badly.
+function Set-Web {
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+    $script:ProgressPreference = 'SilentlyContinue'
+}
+
+# The newest VISE release on GitHub.
+function Get-LatestVise {
+    Set-Web
+    $release = Invoke-RestMethod -UseBasicParsing -TimeoutSec 15 -Uri "https://api.github.com/repos/$ViseRepo/releases/latest" -Headers @{ 'User-Agent' = 'installer' }
+    $asset = $release.assets | Where-Object { $_.name -like 'VISE-Runner-Bundle-*-windows-x64.zip' } | Select-Object -First 1
+    if (-not $asset) { throw 'The newest VISE release has no Windows runner bundle.' }
+    [pscustomobject]@{
+        Tag = $release.tag_name; Version = [version]$release.tag_name.TrimStart('v')
+        Url = $asset.browser_download_url; Sha256 = "$($asset.digest)" -replace '^sha256:', ''
+    }
+}
+
+# Downloads and unpacks the newest runner bundle, once. A file that does not match GitHub's checksum is not used.
+function Save-ViseBundle {
+    if (Test-ViseBundle) { return }
+    if (-not $script:Latest) { throw (Get-Text 'offline') }
+    Set-Web
+    $script:Download = Join-Path $env:TEMP "vault_drill_vise_$PID"
+    New-Item -ItemType Directory -Force -Path $script:Download | Out-Null
+    $zip = Join-Path $script:Download 'vise.zip'
+    Invoke-WebRequest -UseBasicParsing -TimeoutSec 600 -Uri $script:Latest.Url -OutFile $zip
+    if ((Get-FileHash -LiteralPath $zip).Hash -ne $script:Latest.Sha256) { throw (Get-Text 'bad_download') }
+    $unzipped = Join-Path $script:Download 'unzipped'
+    Expand-Archive -LiteralPath $zip -DestinationPath $unzipped -Force
+    $setup = Get-ChildItem -LiteralPath $unzipped -Recurse -Filter 'Install-VISE.cmd' | Select-Object -First 1
+    if (-not $setup) { throw (Get-Text 'bad_download') }
+    $script:ViseDir = $setup.DirectoryName
+}
+
+# The runner program names VISE's own installer looks for, read from it so the list is not copied here. Without
+# GitHub the list is empty, and only folders that already have VISE are found.
 $script:RunnerNames = $null
 function Get-RunnerNames {
     if ($null -eq $script:RunnerNames) {
-        $script:RunnerNames = @()
+        $source = ''
         if (Test-ViseBundle) {
-            $source = [IO.File]::ReadAllText((Join-Path $ViseDir 'Install-VISE.cmd'))
-            $list = [regex]::Match($source, '\$RUNNER_PATTERNS\s*=\s*@\(([^)]*)\)').Groups[1].Value
-            $script:RunnerNames = @([regex]::Matches($list, "'([^']+)'") | ForEach-Object { $_.Groups[1].Value })
+            $source = [IO.File]::ReadAllText((Join-Path $ViseDir 'Install-VISE.ps1'))
+        } elseif ($script:Latest) {
+            try {
+                $source = Invoke-RestMethod -UseBasicParsing -TimeoutSec 15 -Uri "https://raw.githubusercontent.com/$ViseRepo/$($script:Latest.Tag)/scripts/Install-VISE.ps1"
+            } catch {}
         }
+        $list = [regex]::Match($source, '\$RUNNER_PATTERNS\s*=\s*@\(([^)]*)\)').Groups[1].Value
+        $script:RunnerNames = @([regex]::Matches($list, "'([^']+)'") | ForEach-Object { $_.Groups[1].Value })
     }
     $script:RunnerNames
 }
@@ -52,6 +96,63 @@ function Test-Runner([string]$Dir) {
     $false
 }
 
+# LarpMoreBetter's launcher runs mods from the bin folder, not from the folder larp.exe is in.
+function Test-LmbRoot([string]$Dir) {
+    if (-not [IO.Directory]::Exists([IO.Path]::Combine($Dir, 'bin'))) { return $false }
+    [IO.Path]::GetFileName($Dir) -match '^(lmb|larp[ -]?more[ -]?better)' -or
+        [IO.File]::Exists([IO.Path]::Combine($Dir, 'lmb.toml')) -or [IO.File]::Exists([IO.Path]::Combine($Dir, 'larp-launcher.exe'))
+}
+
+# A LarpMoreBetter bin folder.
+function Test-LmbBin([string]$Dir) {
+    [IO.Path]::GetFileName($Dir) -eq 'bin' -and (Test-LmbRoot ([IO.Path]::GetDirectoryName($Dir)))
+}
+
+# VISE's installer moves an install aimed at LarpMoreBetter's bin up to the folder larp.exe is in. While it runs,
+# bin is therefore held one folder deeper, where there is no larp.exe above it, and then put back.
+$LmbHold = 'vise-setup-temp'
+
+# Windows refuses to move a folder while anything has it open. A virus scan lets go in a moment, so it is tried again.
+function Move-Folder([string]$From, [string]$To) {
+    for ($try = 1; ; $try++) {
+        try { [IO.Directory]::Move($From, $To); return } catch {
+            if ($try -ge 10) { throw (Get-Text 'lmb_locked' $From) }
+            Start-Sleep -Milliseconds 500
+        }
+    }
+}
+
+# Puts bin back if the window was closed or the PC stopped while it was held.
+function Restore-LmbBin([string]$Root) {
+    $held = [IO.Path]::Combine($Root, $LmbHold, 'bin')
+    $bin = [IO.Path]::Combine($Root, 'bin')
+    if ([IO.Directory]::Exists($held) -and -not [IO.Directory]::Exists($bin)) {
+        Move-Folder $held $bin
+        [IO.Directory]::Delete([IO.Path]::Combine($Root, $LmbHold))
+    }
+}
+
+# Runs $Action on the folder VISE's installer should work on: the runner, or the held bin.
+function Use-ViseTarget([string]$Runner, [scriptblock]$Work) {
+    $Runner = $Runner.TrimEnd('\')
+    if (-not (Test-LmbBin $Runner)) { return & $Work $Runner }
+    $root = Split-Path $Runner
+    # VISE's installer cannot see a game running from here once bin is held
+    if (Get-Process | Where-Object { $_.Path -and $_.Path.StartsWith("$root\", [StringComparison]::OrdinalIgnoreCase) }) {
+        throw (Get-Text 'close_game')
+    }
+    $hold = Join-Path $root $LmbHold
+    $held = Join-Path $hold 'bin'
+    New-Item -ItemType Directory -Force -Path $hold | Out-Null
+    try {
+        Move-Folder $Runner $held
+        & $Work $held
+    } finally {
+        Restore-LmbBin $root
+        if ([IO.Directory]::Exists($hold) -and -not [IO.Directory]::GetFileSystemEntries($hold)) { [IO.Directory]::Delete($hold) }
+    }
+}
+
 # shortcut: looks 7 folders deep, which covers Steam and Program Files installs; Browse handles anything deeper.
 function Find-Runners([string[]]$Roots, [int]$Depth = 7, [scriptblock]$OnProgress) {
     $queue = New-Object System.Collections.Queue
@@ -59,6 +160,8 @@ function Find-Runners([string[]]$Roots, [int]$Depth = 7, [scriptblock]$OnProgres
     $seen = 0
     while ($queue.Count) {
         $dir, $level = $queue.Dequeue()
+        Restore-LmbBin $dir
+        if (Test-LmbRoot $dir) { [IO.Path]::Combine($dir, 'bin'); continue }
         if (Test-Runner $dir) { $dir; continue }
         if ($level -ge $Depth) { continue }
         if ($OnProgress -and (++$seen % 200) -eq 0) { & $OnProgress $dir }
@@ -85,6 +188,11 @@ function Get-ModFiles([string]$Runner) {
         if ($lib.Name -like 'vault_drill_lang-*' -and (Test-Path -LiteralPath $to)) { continue }
         , @($lib.FullName, $to)
     }
+    # the heat plugin; one the player switched off stays off
+    $asi = Join-Path $Runner 'plugins\vault_drill_heat.asi'
+    $off = Join-Path $Runner 'plugins\.disabled\vault_drill_heat.asi'
+    if (-not (Test-Path -LiteralPath $asi) -and (Test-Path -LiteralPath $off)) { $asi = $off }
+    , @((Join-Path $PSScriptRoot 'plugins\vault_drill_heat.asi'), $asi)
 }
 
 # Missing: not installed. Current: same files as this installer. Outdated: installed, but something differs.
@@ -105,10 +213,10 @@ function Get-ViseVersion([string]$Dir) {
     if (Test-Path -LiteralPath $manifest) { [version](Get-Content -LiteralPath $manifest -Raw | ConvertFrom-Json).version }
 }
 
-# True when this package carries a newer VISE than the folder has.
+# True when GitHub has a newer VISE than the folder has.
 function Test-ViseOlder([string]$Runner) {
     $have = Get-ViseVersion $Runner
-    $have -and $have -lt (Get-ViseVersion $ViseDir)
+    $have -and $script:Latest -and $have -lt $script:Latest.Version
 }
 
 # Reasons the mod would not run in this folder.
@@ -135,8 +243,8 @@ function Get-ViseMenu([string]$Runner) {
     'vise'
 }
 
-# VISE files of this package that the player has switched off: a copy sits in a .disabled folder. Files VISE
-# itself ships switched off are not counted. A folder with a newer VISE than this package is left alone.
+# VISE files of the downloaded bundle that the player has switched off: a copy sits in a .disabled folder. Files VISE
+# itself ships switched off are not counted. A folder with a newer VISE than the bundle is left alone.
 function Get-DisabledVise([string]$Runner) {
     $have = Get-ViseVersion $Runner
     if (-not (Test-ViseBundle) -or ($have -and $have -gt (Get-ViseVersion $ViseDir))) { return }
@@ -160,13 +268,27 @@ function Get-DisabledVise([string]$Runner) {
     }
 }
 
+# The names of switched-off VISE files, for the window. Before a download only VISE's plugins can be told apart,
+# from the list the installed VISE left in the folder.
+function Get-SwitchedOff([string]$Runner) {
+    if (Test-ViseBundle) { return Get-DisabledVise $Runner | ForEach-Object { Split-Path $_.Active -Leaf } }
+    $have = Get-ViseVersion $Runner
+    if ($have -and $script:Latest -and $have -gt $script:Latest.Version) { return }
+    $manifest = Join-Path $Runner 'vise-bundle.json'
+    $plugins = if (Test-Path -LiteralPath $manifest) { (Get-Content -LiteralPath $manifest -Raw | ConvertFrom-Json).bundled_plugins }
+    foreach ($plugin in $plugins) {
+        $name = Split-Path $plugin -Leaf
+        if (Test-Path -LiteralPath (Join-Path $Runner "plugins\.disabled\$name")) { $name }
+    }
+}
+
 # Runs VISE's own installer without prompts. It backs up what it replaces and keeps the player's settings;
 # on uninstall it removes only its own files and restores what it had replaced.
 function Invoke-Vise([string]$Runner, [string]$Action) {
-    if (-not (Test-ViseBundle)) { throw (Get-Text 'no_bundle') }
+    Save-ViseBundle
     $log = Join-Path $env:TEMP "vault_drill_vise_$Action.log"
     $menu = if ($Action -eq 'install') { "-Menu $(Get-ViseMenu $Runner) " } else { '' }
-    $command = '/s /c ""{0}" /{1} "{2}" {3}> "{4}" 2>&1"' -f (Join-Path $ViseDir 'Install-VISE.cmd'), $Action, $Runner.TrimEnd('\'), $menu, $log
+    $command = '/s /c ""{0}" /{1} "{2}" {3}> "{4}" 2>&1"'
     # VISE's installer keeps a switched-off file switched off, so those copies are moved out of its way first.
     # They are deleted once it has succeeded, and put back if it has not.
     $disabled = @(if ($Action -eq 'install') { Get-DisabledVise $Runner })
@@ -177,7 +299,11 @@ function Invoke-Vise([string]$Runner, [string]$Action) {
             Move-Item -LiteralPath $item.Disabled -Destination $aside -Force
             $held += , @($aside, $item.Disabled)
         }
-        $code = (Start-Process -FilePath $env:ComSpec -ArgumentList $command -NoNewWindow -Wait -PassThru).ExitCode
+        $code = Use-ViseTarget $Runner {
+            param($target)
+            $line = $command -f (Join-Path $ViseDir 'Install-VISE.cmd'), $Action, $target, $menu, $log
+            (Start-Process -FilePath $env:ComSpec -ArgumentList $line -NoNewWindow -Wait -PassThru).ExitCode
+        }
         if ($code -eq 3) { throw (Get-Text 'close_game') }
         if ($code -ne 0) { throw (Get-Text 'vise_failed' $code $log) }
         foreach ($item in $disabled) {
@@ -220,7 +346,10 @@ function Install-Mod([string]$Runner, [string]$Language = 'en') {
             $backedUp = $true
         }
         New-Item -ItemType Directory -Force -Path (Split-Path $to) | Out-Null
-        Copy-Item -LiteralPath $from -Destination $to -Force
+        # the running game holds the plugin open, so one that is already the same is left alone
+        if ((Test-Path -LiteralPath $to) -and (Get-FileHash -LiteralPath $from).Hash -eq (Get-FileHash -LiteralPath $to).Hash) { continue }
+        try { Copy-Item -LiteralPath $from -Destination $to -Force }
+        catch { if ($to -like '*.asi') { throw (Get-Text 'close_game') } else { throw } }
     }
     Set-Content -Encoding ascii -LiteralPath (Join-Path $Runner 'scripts\lib\vault_drill_install.luau') "return `"$Language`""
     if ($backedUp) { $backup }
@@ -249,6 +378,13 @@ function Uninstall-Mod([string]$Runner) {
         }
         Remove-Item -LiteralPath $file -Force
     }
+    foreach ($place in 'plugins', 'plugins\.disabled') {
+        $asi = Join-Path $Runner "$place\vault_drill_heat.asi"
+        if (Test-Path -LiteralPath $asi) {
+            try { Remove-Item -LiteralPath $asi -Force } catch { throw (Get-Text 'close_game') }
+        }
+    }
+    Remove-Item -LiteralPath (Join-Path $Runner 'plugins\vault_drill_heat.log') -Force -ErrorAction SilentlyContinue
     if ($backedUp) { $backup }
 }
 
@@ -280,8 +416,8 @@ $label = New-Object System.Windows.Forms.Label -Property @{ Location = '12,10'; 
 $list = New-Object System.Windows.Forms.ListView -Property @{
     Location = '12,32'; Size = '596,190'; View = 'Details'; FullRowSelect = $true; MultiSelect = $false; HideSelection = $false
 }
-[void]$list.Columns.Add('', 360)
-[void]$list.Columns.Add('', 90)
+[void]$list.Columns.Add('', 310)
+[void]$list.Columns.Add('', 140)
 [void]$list.Columns.Add('', 120)
 $list.Columns[2].Width = -2 # fill the rest, or dark mode shows a white gap in the heading
 $status = New-Object System.Windows.Forms.Label -Property @{ Location = '12,262'; Size = '596,48' }
@@ -360,10 +496,12 @@ $buttonText = @{ Missing = 'install'; Current = 'reinstall'; Outdated = 'update'
 function Get-ViseText([string]$Dir) {
     if (-not (Test-Vise $Dir)) { return Get-Text 'vise_missing' }
     $version = Get-ViseVersion $Dir
-    if ($version) { "$version" } else { Get-Text 'vise_present' }
+    if (-not $version) { return Get-Text 'vise_present' }
+    if (Test-ViseOlder $Dir) { Get-Text 'vise_newer' $version $script:Latest.Version } else { "$version" }
 }
 
 function Add-Runner([string]$Dir) {
+    if (Test-LmbRoot $Dir) { $Dir = Join-Path $Dir 'bin' }
     foreach ($item in $list.Items) { if ($item.Text -eq $Dir) { $item.Selected = $true; return } }
     $item = $list.Items.Add($Dir)
     $item.Tag = Get-ModState $Dir
@@ -378,6 +516,13 @@ function Get-FoundText {
 function Start-Search {
     $search.Enabled = $browse.Enabled = $install.Enabled = $modOnly.Enabled = $withVise.Enabled = $removeMod.Enabled = $removeAll.Enabled = $false
     $list.Items.Clear()
+    if (-not $script:Latest) {
+        $status.Text = Get-Text 'checking'
+        $form.Refresh()
+        try { $script:Latest = Get-LatestVise } catch {} # offline: the mod can still be installed where VISE is
+        $script:RunnerNames = $null
+        Set-Language
+    }
     $status.Text = Get-Text 'searching'
     $form.Refresh()
     $roots = [IO.DriveInfo]::GetDrives() | Where-Object { $_.DriveType -eq 'Fixed' -and $_.IsReady } | ForEach-Object { $_.Name }
@@ -388,6 +533,7 @@ function Start-Search {
         if ($form.IsDisposed) { exit }
     } | ForEach-Object { Add-Runner $_ }
     $status.Text = Get-FoundText
+    if (-not $script:Latest) { $status.Text += "`n" + (Get-Text 'offline') }
     $search.Enabled = $browse.Enabled = $true
     if ($list.Items.Count -eq 1) { $list.Items[0].Selected = $true }
 }
@@ -402,16 +548,19 @@ function Update-Selection {
     # VISE is only offered where it is missing, incomplete or older, and is only preselected when the mod needs it.
     $modOnly.Enabled = -not $notes
     $older = Test-ViseOlder $item.Text
-    $disabled = @(Get-DisabledVise $item.Text)
-    $withVise.Enabled = (Test-ViseBundle) -and ([bool]$notes -or $older -or $disabled)
-    # switched-off VISE files are only replaced by installing VISE, so that is preselected for them
-    $withVise.Checked = $withVise.Enabled -and (-not $modOnly.Enabled -or [bool]$disabled)
+    $disabled = @(Get-SwitchedOff $item.Text)
+    $withVise.Enabled = [bool]$script:Latest -and ([bool]$notes -or $older -or $disabled)
+    # where VISE is found and complete, the mod alone is the default: VISE is only preselected when the mod needs it
+    $withVise.Checked = $withVise.Enabled -and -not $modOnly.Enabled
     $modOnly.Checked = $modOnly.Enabled -and -not $withVise.Checked
     $install.Enabled = $modOnly.Enabled -or $withVise.Enabled
     $removeMod.Enabled = $item.Tag -ne 'Missing'
-    $removeAll.Enabled = (Test-Vise $item.Text) -and (Test-ViseBundle)
-    if ($older -and $modOnly.Enabled) { $notes += Get-Text 'can_update' (Get-ViseVersion $item.Text) (Get-ViseVersion $ViseDir) }
-    if ($disabled) { $notes += Get-Text 'disabled_vise' (($disabled | ForEach-Object { Split-Path $_.Active -Leaf }) -join ', ') }
+    $removeAll.Enabled = (Test-Vise $item.Text) -and [bool]$script:Latest
+    $lmb = Test-LmbBin $item.Text
+    if ($lmb) { $notes += Get-Text 'lmb_bin' }
+    if ($notes -and -not $script:Latest) { $notes += Get-Text 'offline' }
+    if ($older -and $modOnly.Enabled) { $notes += Get-Text 'can_update' (Get-ViseVersion $item.Text) $script:Latest.Version }
+    if ($disabled) { $notes += Get-Text 'disabled_vise' ($disabled -join ', ') }
     $status.Text = if ($notes) { $notes -join "`n" } else { Get-Text 'ready' $item.Text }
 }
 
@@ -437,6 +586,9 @@ function Start-Uninstall([bool]$AndVise) {
     try {
         # VISE first: if the game is still running it refuses, and nothing has been removed yet
         if ($AndVise) {
+            $status.Text = Get-Text 'downloading' $script:Latest.Version
+            $form.Refresh()
+            Save-ViseBundle
             $status.Text = Get-Text 'removing_vise'
             $form.Refresh()
             Invoke-Vise $item.Text 'uninstall'
@@ -451,15 +603,15 @@ function Start-Uninstall([bool]$AndVise) {
     }
 }
 
-# Asked once per folder while the window is open. The newest VISE here means the one in this package.
+# Asked once per folder while the window is open.
 $asked = @{}
 function Request-ViseUpdate {
     if (-not $search.Enabled -or -not $list.SelectedItems.Count) { return }
     $folder = $list.SelectedItems[0].Text
-    if ($asked[$folder] -or -not (Test-ViseBundle) -or -not (Test-Vise $folder) -or -not (Test-ViseOlder $folder)) { return }
+    if ($asked[$folder] -or -not (Test-Vise $folder) -or -not (Test-ViseOlder $folder)) { return }
     $asked[$folder] = $true
-    $question = Get-Text 'ask_update_vise' (Get-ViseVersion $folder) (Get-ViseVersion $ViseDir) $folder
-    if ([System.Windows.Forms.MessageBox]::Show($form, $question, (Get-Text 'update_title'), 'YesNo', 'Question') -eq 'Yes') {
+    $question = Get-Text 'ask_update_vise' (Get-ViseVersion $folder) $script:Latest.Version $folder
+    if ([System.Windows.Forms.MessageBox]::Show($form, $question, (Get-Text 'update_title'), 'YesNo', 'Question', 'Button2') -eq 'Yes') {
         $withVise.Checked = $true
         Start-Install
     }
@@ -475,7 +627,7 @@ $browse.Add_Click({
     $dialog = New-Object System.Windows.Forms.FolderBrowserDialog -Property @{ Description = (Get-Text 'browse_desc') }
     if ($dialog.ShowDialog($form) -ne 'OK') { return }
     # VISE's installer makes the final check, so a renamed runner program is accepted here
-    if ((Test-Vise $dialog.SelectedPath) -or (Get-ChildItem -LiteralPath $dialog.SelectedPath -Filter *.exe)) { Add-Runner $dialog.SelectedPath }
+    if ((Test-Vise $dialog.SelectedPath) -or (Test-LmbBin $dialog.SelectedPath) -or (Get-ChildItem -LiteralPath $dialog.SelectedPath -Filter *.exe)) { Add-Runner $dialog.SelectedPath }
     else { $status.Text = Get-Text 'no_runner' $dialog.SelectedPath }
 })
 
@@ -483,6 +635,9 @@ function Start-Install {
     $item = $list.SelectedItems[0]
     try {
         if ($withVise.Checked) {
+            $status.Text = Get-Text 'downloading' $script:Latest.Version
+            $form.Refresh()
+            Save-ViseBundle
             $status.Text = Get-Text 'installing_vise'
             $form.Refresh()
             Invoke-Vise $item.Text 'install'
@@ -499,7 +654,7 @@ function Start-Install {
 
 $install.Add_Click({
     $item = $list.SelectedItems[0]
-    $what = if ($withVise.Checked) { Get-Text 'what_both' (Get-ViseVersion $ViseDir) } else { 'The Ultimate Bank Heist Mod' }
+    $what = if ($withVise.Checked) { Get-Text 'what_both' $script:Latest.Version } else { 'The Ultimate Bank Heist Mod' }
     $question = Get-Text "ask_$($buttonText[$item.Tag])" $what $item.Text
     if ([System.Windows.Forms.MessageBox]::Show($form, $question, 'The Ultimate Bank Heist Mod', 'YesNo', 'Question') -eq 'Yes') { Start-Install }
 })
@@ -514,7 +669,7 @@ function Set-Language {
     $list.Columns[1].Text = Get-Text 'col_vise'
     $list.Columns[2].Text = Get-Text 'col_mod'
     $modOnly.Text = Get-Text 'mod_only'
-    $withVise.Text = Get-Text 'with_vise' (Get-ViseVersion $ViseDir)
+    $withVise.Text = if ($script:Latest) { Get-Text 'with_vise' $script:Latest.Version } else { Get-Text 'with_vise_offline' }
     $search.Text = Get-Text 'search_again'
     $browse.Text = Get-Text 'browse'
     $removeMod.Text = Get-Text 'remove_mod'
@@ -534,3 +689,4 @@ $search.Enabled = $false
 Set-Language
 $form.Add_Shown({ Start-Search })
 [void]$form.ShowDialog()
+if ($script:Download) { Remove-Item -LiteralPath $script:Download -Recurse -Force -ErrorAction SilentlyContinue }

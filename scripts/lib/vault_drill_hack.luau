@@ -3,7 +3,8 @@ local Hack = {}
 
 Hack.COLS, Hack.ROWS = 56, 31
 local COLS, ROWS = Hack.COLS, Hack.ROWS
-local INTRO, CRASH, CLEAR = 1.8, 1.0, 1.0 -- seconds
+local INTRO, CRASH, CLEAR = 1.8, 1.0, 0.5 -- seconds
+local NEXT_INTRO = 0.5 -- before a later level starts moving: with CLEAR, one second from one level to the next
 
 local DIRS = { up = { 0, -1 }, down = { 0, 1 }, left = { -1, 0 }, right = { 1, 0 } }
 local OPPOSITE = { up = "down", down = "up", left = "right", right = "left" }
@@ -56,6 +57,53 @@ Hack.LEVELS = {
 		start = { c = 3, r = 30, dir = "up" }, exit = 22,
 		blocks = { { 7, 5, 3, 26 }, { 10, 5, 32, 3 }, { 15, 12, 19, 3 }, { 39, 8, 3, 18 }, { 15, 22, 19, 4 },
 			{ 47, 0, 3, 16 }, { 46, 26, 4, 5 } },
+	},
+	{ -- gates
+		start = { c = 3, r = 30, dir = "up" }, exit = 9,
+		blocks = { { 9, 0, 3, 4 }, { 9, 10, 3, 21 }, { 20, 0, 3, 20 }, { 20, 26, 3, 5 }, { 31, 0, 3, 6 },
+			{ 31, 12, 3, 19 }, { 42, 0, 3, 18 }, { 42, 24, 3, 7 } },
+	},
+	{ -- comb
+		start = { c = 3, r = 30, dir = "up" }, exit = 27,
+		blocks = { { 7, 6, 3, 25 }, { 14, 0, 3, 25 }, { 21, 6, 3, 25 }, { 28, 0, 3, 25 }, { 35, 6, 3, 25 },
+			{ 42, 0, 3, 25 }, { 49, 6, 3, 25 } },
+	},
+	{ -- city blocks
+		start = { c = 3, r = 30, dir = "up" }, exit = 17,
+		blocks = { { 7, 3, 6, 6 }, { 7, 13, 6, 6 }, { 7, 23, 6, 6 }, { 17, 0, 6, 5 }, { 17, 8, 6, 6 },
+			{ 17, 18, 6, 6 }, { 17, 27, 6, 4 }, { 27, 3, 6, 6 }, { 27, 13, 6, 6 }, { 27, 23, 6, 6 }, { 37, 0, 6, 5 },
+			{ 37, 8, 6, 6 }, { 37, 18, 6, 6 }, { 37, 27, 6, 4 }, { 47, 3, 5, 6 }, { 47, 23, 5, 6 } },
+	},
+	{ -- chambers
+		start = { c = 3, r = 30, dir = "up" }, exit = 4,
+		blocks = { { 14, 6, 28, 3 }, { 14, 22, 28, 3 }, { 14, 9, 3, 8 }, { 39, 14, 3, 8 }, { 27, 9, 3, 8 },
+			{ 6, 0, 4, 12 }, { 46, 19, 4, 12 } },
+	},
+	{ -- diagonals
+		start = { c = 3, r = 30, dir = "up" }, exit = 28,
+		blocks = { { 6, 4, 7, 5 }, { 13, 9, 7, 5 }, { 20, 14, 7, 5 }, { 27, 19, 7, 5 }, { 30, 0, 7, 5 },
+			{ 37, 5, 7, 5 }, { 44, 10, 7, 5 }, { 43, 24, 4, 7 } },
+	},
+	{ -- switchback
+		start = { c = 3, r = 30, dir = "up" }, exit = 3,
+		blocks = { { 0, 8, 44, 3 }, { 12, 19, 44, 3 }, { 22, 11, 3, 4 }, { 32, 15, 3, 4 }, { 22, 26, 3, 5 },
+			{ 34, 0, 3, 4 } },
+	},
+	{ -- scatter
+		start = { c = 3, r = 30, dir = "up" }, exit = 13,
+		blocks = { { 6, 8, 4, 4 }, { 8, 21, 4, 4 }, { 14, 2, 4, 4 }, { 15, 14, 4, 4 }, { 18, 25, 4, 4 },
+			{ 23, 7, 4, 4 }, { 25, 19, 4, 4 }, { 31, 1, 4, 4 }, { 32, 12, 4, 4 }, { 33, 25, 4, 4 }, { 40, 7, 4, 4 },
+			{ 41, 18, 4, 4 }, { 48, 2, 4, 4 }, { 49, 11, 4, 4 }, { 49, 24, 4, 4 } },
+	},
+	{ -- pinch
+		start = { c = 3, r = 30, dir = "up" }, exit = 15,
+		blocks = { { 10, 0, 4, 13 }, { 10, 18, 4, 13 }, { 22, 8, 4, 15 }, { 34, 0, 4, 13 }, { 34, 18, 4, 13 },
+			{ 46, 8, 4, 15 } },
+	},
+	{ -- the lock
+		start = { c = 3, r = 30, dir = "up" }, exit = 7,
+		blocks = { { 6, 0, 3, 24 }, { 15, 7, 3, 24 }, { 18, 7, 17, 3 }, { 24, 16, 20, 3 }, { 44, 4, 3, 22 },
+			{ 30, 25, 3, 6 }, { 38, 0, 3, 10 }, { 50, 12, 6, 3 } },
 	},
 }
 
@@ -119,7 +167,7 @@ function Hack.new(opts)
 end
 
 function Hack.speed(s): number
-	return s.base_speed * (1 + 0.1 * (s.number - 1))
+	return s.base_speed * (1 + 0.1 * math.min(s.number - 1, 8)) -- no faster after the ninth
 end
 
 -- Queues a turn. Straight reversals and repeats are ignored; two turns can wait at once.
@@ -161,6 +209,7 @@ function Hack.step(s, dt: number): string?
 			return "success"
 		end
 		load_level(s, s.number + 1)
+		s.timer = NEXT_INTRO
 		return "level"
 	elseif s.state ~= "playing" then
 		return nil

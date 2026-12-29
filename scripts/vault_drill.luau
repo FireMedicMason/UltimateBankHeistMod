@@ -88,10 +88,17 @@ end
 
 local loot = Loot.new(native)
 local bypass = Bypass.new(native)
+vise.on_unload(function() bypass:remove_circle() end) -- or a reload would leave it on the map
+bypass.marker_text = function() return Text.plain("search_marker") end
+bypass.return_stars = function() return settings.return_stars end
 local offer = nil -- footage destroyed: { x, y, z, left, practice? }
 local hack = nil -- the bypass being played: { s = Hack state, offer, health }
 local rooms = vise.storage.get("rooms") or {} -- security rooms marked by hand: { x, y, z }
 bypass.search = vise.storage.get("police_set")
+-- VISE cannot write game memory: vault_drill_heat.asi watches this count in the saved data and ends the police heat
+bypass.end_heat = function()
+	vise.storage.set("heat_clear", (vise.storage.get("heat_clear") or 0) + 1)
+end
 
 local function ped()
 	local h = native("PLAYER::PLAYER_PED_ID", "->h")
@@ -777,7 +784,6 @@ vise.on_tick(function(dt: number)
 			if result == "overheat" then
 				if math.random() < settings.alarm_chance and settings.wanted > 0 and not bypass:alarm_off(x, y) then
 					native("PLAYER::SET_PLAYER_WANTED_LEVEL", "h,i32->", p, math.floor(settings.wanted))
-					bypass:tripped(x, y)
 					say("alarm_tripped")
 				else
 					say("overheated")
@@ -809,10 +815,10 @@ vise.on_tick(function(dt: number)
 			local fx, fy = native("ENTITY::GET_ENTITY_FORWARD_VECTOR", "h->v3", p)
 			return if fx then (ray(p, x, y, z, fx, fy, 3)) else nil
 		end)
-		if destroyed and settings.hack_alarm and not bypass:active() then
+		if destroyed and settings.hack_alarm and not bypass:active() and bypass:in_bank(p, x, y, z, Config.BANKS) then
 			offer = { x = x, y = y, z = z }
 		elseif settings.hack_alarm and settings.hack_room and not offer and not bypass:active()
-			and bypass:security_room(p, x, y, z, rooms) then
+			and bypass:security_room(p, x, y, z, rooms, Config.BANKS) then
 			offer = { x = x, y = y, z = z, room = true }
 			vise.log(string.format("[vault_drill] security room at %.2f,%.2f,%.2f", x, y, z))
 		end
@@ -822,7 +828,8 @@ vise.on_tick(function(dt: number)
 		-- stays until you say no, win or lose; "no" is a hold, so a button mashed in a fight does not throw it away
 		-- a vault door in reach comes first, so the start button still drills it
 		offer.near = math.sqrt((x - offer.x) ^ 2 + (y - offer.y) ^ 2) <= (if offer.room then 3 else 8)
-			and (offer.practice == true or not (target and not is_open(target.key)))
+			and (offer.practice == true or (not (target and not is_open(target.key))
+				and (native("INTERIOR::GET_INTERIOR_FROM_ENTITY", "h->i32", p) or 0) ~= 0))
 		if not offer.near or not held.stop then
 			offer.no = nil
 		elseif pressed.stop then

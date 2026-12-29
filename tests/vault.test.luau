@@ -291,6 +291,8 @@ end)
 
 T.test("bypass: a marked security room offers the game until no thanks", function()
 	world({ hack_levels = 1, hack_room = true, include_banks = false, include_vaults = false })
+	T.fake("INTERIOR::GET_INTERIOR_FROM_ENTITY", "i32", 5)
+	T.fake("SCRIPT::_GET_NEAREST_ROBBERY_SITE", "u32", 0x03aa7058)
 	menu("vault_drill", "mark", "action")
 	T.wait(600)
 	T.logged("security room at")
@@ -309,16 +311,18 @@ T.test("bypass: a marked security room offers the game until no thanks", functio
 	T.equal(T.log_count("alarm bypass started"), started + 1, "offered again after no thanks")
 	menu("vault_drill", "mark", "action") -- unmark, so later tests are not offered it
 	T.logged("Security room removed")
+	T.fake("INTERIOR::GET_INTERIOR_FROM_ENTITY", "i32", 0)
 	vise.events.emit("vault_drill:set", { include_banks = true, include_vaults = true })
 end)
 
 T.test("bypass: a server rack in front of you in a bank offers the game, a recorder does not", function()
 	local Bypass = require("vault_drill_bypass")
 	local model = "0x1D76C3A09945F3A7" -- prop_am_server_small_01a
+	local site, indoors = 0x03aa7058, 5 -- ShoreFront - Ocean Beach
 	local b = Bypass.new(function(name: string)
 		if name == "ENTITY::GET_ENTITY_MODEL" then return model end
-		if name == "INTERIOR::GET_INTERIOR_FROM_ENTITY" then return 5 end
-		if name == "SCRIPT::_GET_NEAREST_ROBBERY_SITE" then return 99 end
+		if name == "INTERIOR::GET_INTERIOR_FROM_ENTITY" then return indoors end
+		if name == "SCRIPT::_GET_NEAREST_ROBBERY_SITE" then return site end
 		return nil
 	end)
 	local function ahead() return T.handle(9) end
@@ -331,6 +335,16 @@ T.test("bypass: a server rack in front of you in a bank offers the game, a recor
 	model = "0xE5CF894B2A796B36" -- the recorder
 	b:watch(1, ahead)
 	T.truthy(not b:security_room(1, 0, 0, 0, {}), "offered at a recorder")
+	-- only inside a bank
+	local mark = { { x = 0, y = 0, z = 0 } }
+	site = 0x02ac6134 -- a convenience shop
+	T.truthy(not b:in_bank(1, 0, 0, 0, {}), "a shop counted as a bank")
+	T.truthy(not b:security_room(1, 0, 0, 0, mark), "a marked room outside a bank offered")
+	T.truthy(b:in_bank(1, 0, 0, 0, { { x = 5, y = 0, z = 0 } }), "a mapped bank vault not counted")
+	T.truthy(b:in_bank(1, -1405, 2789, 10, {}), "Druthers State Bank refused")
+	T.truthy(b:in_bank(1, -5055, -3273, 5, {}), "ShoreFront, Watson Bay refused")
+	site, indoors = 0x03aa7058, 0
+	T.truthy(not b:in_bank(1, 0, 0, 0, {}), "out in the street counted as inside")
 end)
 
 T.test("the overheat warning can be saved by easing off, else progress restarts", function()
@@ -375,7 +389,7 @@ T.test("pins: passing one shakes, and overheating drops back to the last, easing
 	T.truthy(g.progress >= 0.5 and g.progress < 0.52, "not back to the second pin")
 end)
 
-T.test("bypass: after a tripped alarm the police ignore the player until they leave the bank", function()
+T.test("bypass: the police ignore the player until they leave the bank", function()
 	local Bypass = require("vault_drill_bypass")
 	local ignored, stars = false, 3
 	local b = Bypass.new(function(name: string, _sig: string, ...)
@@ -387,12 +401,8 @@ T.test("bypass: after a tripped alarm the police ignore the player until they le
 		return nil
 	end)
 	b:success(1, 0, 0, 0, false)
-	T.truthy(not ignored, "ignored with no alarm tripped")
-	b:reset()
-	stars = 3
-	b:tripped(0, 0)
-	b:success(1, 0, 0, 0, false)
-	T.truthy(ignored and stars == 0, "not ignored after the alarm")
+	T.truthy(ignored and stars == 0, "not ignored after the bypass")
+	T.equal(Bypass.GRACE, 30) -- the messages quote it
 	b:tend(1, 10, 0, 0, 1)
 	T.truthy(ignored, "ended inside the bank")
 	b:tend(1, 100, 0, 0, 1)
@@ -564,9 +574,51 @@ T.test("bypass: no reversing, walls cost lives, a route clears the level", funct
 	T.equal(result.success, 1)
 end)
 
+T.test("bypass: police at the bank are removed, and only someone outside it counts as a witness", function()
+	local Bypass = require("vault_drill_bypass")
+	local me, cop, far_cop, teller, passer = T.handle(1), T.handle(2), T.handle(3), T.handle(4), T.handle(5)
+	local cruiser, own = T.handle(6), T.handle(7)
+	local peds, cars, gone = { me, cop, far_cop, teller }, { cruiser, own }, {}
+	local stars, dispatch = 3, true
+	local b = Bypass.new(function(name: string, _sig: string, ...)
+		local args = { ... }
+		if name == "VISE::_POOL_SNAPSHOT" then return #(if args[1] == 0 then peds else cars)
+		elseif name == "VISE::_POOL_SNAPSHOT_AT" then return (if args[1] == 0 then peds else cars)[args[2] + 1]
+		elseif name == "PED::GET_PED_RELATIONSHIP_GROUP_HASH" then
+			return if args[1] == cop or args[1] == far_cop then 0xA49E591C else 1
+		elseif name == "ENTITY::GET_ENTITY_COORDS" then return (if args[1] == far_cop then 500 else 5), 0, 0
+		elseif name == "PLAYER::GET_PLAYERS_LAST_VEHICLE" then return own
+		elseif name == "VEHICLE::_IS_LAW_ENFORCEMENT_VEHICLE" then return true
+		elseif name == "PED::DELETE_PED" or name == "VEHICLE::DELETE_VEHICLE" then
+			gone[buffer.tostring(args[1])] = true
+		elseif name == "PED::IS_PED_HUMAN" or name == "ENTITY::HAS_ENTITY_CLEAR_LOS_TO_ENTITY" then return true
+		elseif name == "INTERIOR::GET_INTERIOR_FROM_ENTITY" then return if args[1] == passer then 0 else 7
+		elseif name == "LAW::ARE_WITNESSES_ACTIVE" then return true
+		elseif name == "PLAYER::GET_PLAYER_WANTED_LEVEL" then return stars
+		elseif name == "PLAYER::CLEAR_PLAYER_WANTED_LEVEL" then stars = 0
+		elseif name == "PLAYER::SET_DISPATCH_COPS_FOR_PLAYER" then dispatch = args[2]
+		end
+		return nil
+	end)
+	b:success(me, 0, 0, 0, false)
+	T.truthy(gone[cop] and gone[cruiser], "police at the bank left there")
+	T.truthy(not gone[far_cop] and not gone[own] and not gone[teller] and not gone[me], "removed too much")
+	T.truthy(not dispatch, "more police can be sent")
+	stars = 2 -- the teller calls it in: they are inside, so it does not count
+	T.equal(b:tend(me, 0, 0, 0, 1), nil)
+	T.equal(stars, 0)
+	table.insert(peds, passer)
+	stars = 2
+	T.equal(b:tend(me, 0, 0, 0, 1), "witness")
+	T.equal(stars, 2)
+	T.truthy(dispatch, "police still held back after a witness outside")
+end)
+
 T.test("bypass: destroyed footage is noticed, police stay off unless a witness reports", function()
 	local Bypass = require("vault_drill_bypass")
 	local game = { count = 2, stars = 0, witness = false, inside = 7, resets = 0 }
+	local passer = T.handle(5) -- someone on the pavement
+	local heat = 0
 	local b = Bypass.new(function(name: string, _sig: string, ...)
 		local args = { ... }
 		if name == "STATS::STAT_ID_IS_VALID" then return buffer.readu32(args[1], 8) == 0x5b5eeffe end
@@ -580,10 +632,17 @@ T.test("bypass: destroyed footage is noticed, police stay off unless a witness r
 		if name == "LAW::_SET_INCIDENT_LAST_SEEN_COORDS" then game.seen = args[2] end
 		if name == "LAW::ARE_WITNESSES_ACTIVE" then return game.witness end
 		if name == "LAW::_CREATE_LAW_DISPATCH_RESPONSE_FOR_COORDS" then game.searches = (game.searches or 0) + 1 return 1 end
-		if name == "INTERIOR::GET_INTERIOR_FROM_ENTITY" then return game.inside end
+		if name == "MAP::BLIP_ADD_FOR_RADIUS" then game.circle = args[2] return 9 end
+		if name == "MAP::REMOVE_BLIP" then game.circle = nil end
+		if name == "INTERIOR::GET_INTERIOR_FROM_ENTITY" then return if args[1] == passer then 0 else game.inside end
+		if name == "VISE::_POOL_SNAPSHOT" then return if args[1] == 0 then 1 else 0 end
+		if name == "VISE::_POOL_SNAPSHOT_AT" then return passer end
+		if name == "ENTITY::GET_ENTITY_COORDS" then return 1, 0, 0 end
+		if name == "PED::IS_PED_HUMAN" or name == "ENTITY::HAS_ENTITY_CLEAR_LOS_TO_ENTITY" then return true end
 		return nil
 	end)
 	local function none() return nil end
+	b.end_heat = function() heat += 1 end
 	T.truthy(not b:watch(1, none), "first reading is the baseline")
 	game.count = 3
 	T.truthy(b:watch(1, none), "footage not noticed")
@@ -591,16 +650,21 @@ T.test("bypass: destroyed footage is noticed, police stay off unless a witness r
 	b:success(1, 0, 0, 0, true)
 	T.equal(game.stars, 0)
 	T.equal(game.resets, 1)
+	T.equal(heat, 1, "no heat clear asked for on winning")
 	game.stars = 2 -- the law on its own: cleared
 	T.equal(b:tend(1, 0, 0, 0, 1), nil)
 	T.equal(game.stars, 0)
 	game.inside = 0 -- left the bank
 	for _ = 1, 29 do T.equal(b:tend(1, 0, 0, 0, 1), nil) end
+	T.equal(heat, 2, "heat clear asked for once on leaving")
 	T.truthy(b:active(), "ended early")
 	T.truthy(b:tend(1, 0, 0, 0, 1.5), "did not end after 30 seconds")
 	T.truthy(not b:active())
 	T.equal(game.stars, 0, "stars instead of a search")
 	T.equal(game.searches, 1, "police not sent to search")
+	T.equal(game.circle, 0, "no circle over the bank")
+	b:tend(1, 0, 0, 0, 100)
+	T.equal(game.circle, nil, "circle left on the map")
 	game.searches = 0
 	-- bypass first, then drill: nothing was showing, so nothing comes back
 	game.inside, game.stars = 7, 0
@@ -609,7 +673,9 @@ T.test("bypass: destroyed footage is noticed, police stay off unless a witness r
 	game.stars = 2 -- something set stars off inside: cleared, and not held against you
 	b:tend(1, 0, 0, 0, 1)
 	game.inside = 0
-	b:tend(1, 0, 0, 0, 31)
+	T.equal(b:tend(1, 0, 0, 0, 31), "police_searching")
+	T.equal(game.searches, 1, "police not called to the bank after a quiet heist")
+	game.searches = 0
 	T.equal(game.stars, 0, "a quiet heist got stars")
 	T.truthy(b:alarm_off(5, 0), "alarm back while still at the bank")
 	b:tend(1, 500, 0, 0, 1)
@@ -620,15 +686,14 @@ T.test("bypass: destroyed footage is noticed, police stay off unless a witness r
 	b:drilled(1, 0, 0, 3)
 	T.equal(b:warning(), nil)
 	game.inside = 0
-	b:tend(1, 0, 0, 0, 1)
-	T.equal(b:warning(), 29)
+	b:tend(1, 0, 0, 0, 0.25)
+	T.equal(b:warning(), 30)
+	game.inside = 7 -- a step over the doorway is not coming back
+	T.equal(b:tend(1, 0, 0, 0, 1), nil)
+	T.equal(game.stars, 0, "stars for standing in the doorway")
+	game.inside = 0
 	b:tend(1, 0, 0, 0, 5)
 	T.equal(b:warning(), nil, "warning stayed up")
-	game.inside = 7 -- in and out again: not said twice
-	b:tend(1, 0, 0, 0, 1)
-	game.inside = 0
-	b:tend(1, 0, 0, 0, 1)
-	T.equal(b:warning(), nil, "warned twice")
 	T.truthy(b:tend(1, 0, 0, 0, 31), "no heat area")
 	T.equal(game.stars, 0, "stars before going back")
 	T.equal(game.searches, 1, "police not sent to search")
@@ -636,16 +701,46 @@ T.test("bypass: destroyed footage is noticed, police stay off unless a witness r
 	T.equal(game.stars, 0)
 	b:tend(1, 100, 0, 0, 1)
 	T.truthy(b:tend(1, 10, 0, 0, 1), "not recognised on return")
-	T.equal(game.stars, 3)
+	T.equal(game.stars, 2)
 	game.stars, game.inside = 0, 7
 	b:success(1, 0, 0, 0, false)
 	game.witness, game.stars = true, 2
 	T.truthy(b:tend(1, 0, 0, 0, 1), "witness report ignored")
 	T.equal(game.stars, 2, "a reported robbery keeps its stars")
+	-- back inside before the police are due: wanted, even after a quiet win
+	game.inside, game.stars = 7, 0
+	b:success(1, 0, 0, 0, false)
+	game.inside = 0
+	b:tend(1, 0, 0, 0, 10)
+	game.inside = 7
+	T.equal(b:tend(1, 0, 0, 0, 1), "suspect")
+	T.equal(game.stars, 2, "no wanted level for coming back")
+	-- and after the police have been called, however quiet it was
+	game.inside, game.stars = 7, 0
+	b:success(1, 0, 0, 0, false)
+	game.inside = 0
+	T.equal(b:tend(1, 0, 0, 0, 31), "police_searching")
+	game.inside = 7
+	T.equal(b:tend(1, 0, 0, 0, 1), "suspect")
+	T.equal(game.stars, 2, "going back in after the search went unnoticed")
+	T.truthy(not b:active())
+	T.truthy(not b:alarm_off(0, 0), "drill alarm still off after coming back")
+	-- switched off: no stars, and the 30 seconds run on as if still outside
+	b.return_stars = function() return false end
+	game.inside, game.stars = 7, 0
+	b:success(1, 0, 0, 0, false)
+	game.inside = 0
+	b:tend(1, 0, 0, 0, 10)
+	game.inside = 7
+	T.equal(b:tend(1, 0, 0, 0, 10), nil)
+	T.equal(game.stars, 0, "stars with the switch off")
+	T.equal(b:tend(1, 0, 0, 0, 11), "police_searching")
+	T.equal(b:tend(1, 0, 0, 0, 1), nil)
+	T.equal(game.stars, 0, "stars after the search with the switch off")
 end)
 
-T.test("bypass: nine levels, and each run plays different ones picked at random", function()
-	T.equal(#Hack.LEVELS, 9)
+T.test("bypass: eighteen levels, and each run plays different ones picked at random", function()
+	T.equal(#Hack.LEVELS, 18)
 	local seen = {}
 	for _ = 1, 200 do
 		local s = Hack.new({ levels = 3, lives = 1, speed = 8 })
@@ -656,8 +751,8 @@ T.test("bypass: nine levels, and each run plays different ones picked at random"
 			mine[n], seen[n] = true, true
 		end
 	end
-	for n = 1, 9 do T.truthy(seen[n], `level {n} is never picked`) end
-	T.equal(#Hack.new({ levels = 9, lives = 1, speed = 8 }).order, 9)
+	for n = 1, 18 do T.truthy(seen[n], `level {n} is never picked`) end
+	T.equal(#Hack.new({ levels = 18, lives = 1, speed = 8 }).order, 18)
 	-- every level has a way through at least two cells wide, so none needs a perfect line
 	for n, level in Hack.LEVELS do
 		vise.wait(0)
