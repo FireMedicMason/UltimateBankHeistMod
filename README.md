@@ -1,5 +1,6 @@
 # The Ultimate Bank Heist Mod
 #   Author | FireMedicMason
+# DO NOT REDISTRIBUTE WITHOUT CREDIT.
 
 Drill open bank vault doors. Single player only as of now. Written for VISE and using VI (1.0.2.1)
 
