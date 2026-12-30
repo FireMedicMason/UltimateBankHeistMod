@@ -56,4 +56,4 @@ The mod pays nothing itself: the money is whatever the game has in the vault, an
 
 ## Credits
 
-Door and native names are from the Florinida Research Library by MK. The door-system takes heavy inspiration from Bank Heist Mod (MIT)
+Door and native names are from the Florinida Research Library by MK. The door-system takes inspiration from Bank Heist Mod (SIEMIPIER)
