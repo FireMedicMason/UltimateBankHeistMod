@@ -410,6 +410,9 @@ local function shop_name(): string
 end
 
 local function start(p, t)
+	-- the model tells Jason from Lucia in a bug report
+	local model = native("ENTITY::GET_ENTITY_MODEL", "h->u64", p)
+	vise.log(`[vault_drill] drill start at {t.key}: model {model or "?"} drill={has_drill} charges={charges}`)
 	if not has_drill then
 		say("need_drill", { store = shop_name() })
 		return
@@ -430,6 +433,7 @@ local function start(p, t)
 	end
 	drill = { t = t, g = Minigame.new(settings, 1) }
 	play_anim(p)
+	drill.check_anim = clock + 0.5
 end
 
 -- Inside (or right by) a vault that is already open there is nothing more to drill.
@@ -772,6 +776,11 @@ vise.on_tick(function(dt: number)
 
 	if drill then
 		local t = drill.t
+		if drill.check_anim and clock >= drill.check_anim then
+			drill.check_anim = nil
+			local playing = native("ENTITY::IS_ENTITY_PLAYING_ANIM", "h,u32,u32,i32->b", p, DRILL_DICT, DRILL_CLIP, 3)
+			vise.log(`[vault_drill] drill animation playing={playing}`)
+		end
 		if math.sqrt((x - t.x) ^ 2 + (y - t.y) ^ 2) > settings.reach + 0.8 then
 			stop("drill_moved")
 		elseif pressed.stop then
